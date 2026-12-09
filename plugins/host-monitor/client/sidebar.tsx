@@ -539,7 +539,12 @@ function HostPopover({
           {data.loadAverage.map((n) => n.toFixed(2)).join(" ")}
         </Text>
       </View>
-      <ScrollView style={frame.body} contentContainerStyle={frame.content}>
+      {/* No bounce: inside the sheet's own scroll view of apps before 0.20 it would take the swipe on iOS. */}
+      <ScrollView
+        style={frame.body}
+        contentContainerStyle={frame.content}
+        alwaysBounceVertical={false}
+      >
         <PreviewRow
           theme={theme}
           icon="Cpu"
