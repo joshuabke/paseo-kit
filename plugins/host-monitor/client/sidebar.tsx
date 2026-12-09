@@ -4,7 +4,7 @@ import {
   type PluginPopoverProps,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
 import { useCallback, useState } from "react";
 import {
   Pressable,
@@ -16,6 +16,7 @@ import {
 import { displaySettings, hiddenMetrics, type MetricKey } from "../shared/settings";
 import { sumGpuMemory, type GpuUsage, type hostStatsRpc } from "../shared/stats";
 import { formatBytes, formatCompactRate, formatPercent, formatRate, formatUptime } from "./format";
+import { popoverFrame } from "./popover-frame";
 import {
   Meter,
   Sparkline,
@@ -504,15 +505,11 @@ function HostPopover({
   openScreen,
 }: PluginPopoverProps) {
   const { data } = useHostStats();
-  const rootStyle = {
-    gap: 10,
-    padding: layout.compact ? 16 : 12,
-    minWidth: 240,
-    backgroundColor: theme.colors.surface1,
-  };
+  const frame = popoverFrame(layout.compact);
+  const rootStyle = [frame.root, { backgroundColor: theme.colors.surface1 }];
   if (!data) {
     return (
-      <View style={rootStyle}>
+      <View style={[rootStyle, frame.loading]}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: FONT_SIZE }}>Loading...</Text>
       </View>
     );
@@ -522,7 +519,7 @@ function HostPopover({
 
   return (
     <View style={rootStyle}>
-      <View style={{ gap: 2 }}>
+      <View style={frame.header}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: ICON_GAP }}>
           <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: FONT_SIZE + 1 }}>
             {data.hostname}
@@ -542,56 +539,63 @@ function HostPopover({
           {data.loadAverage.map((n) => n.toFixed(2)).join(" ")}
         </Text>
       </View>
-      <PreviewRow
-        theme={theme}
-        icon="Cpu"
-        label={`CPU · ${data.cpuCount} cores`}
-        value={formatPercent(current.cpuPercent)}
-        color={loadColor(theme, current.cpuPercent)}
-        values={history.map((s) => s.cpuPercent)}
-      />
-      {current.cpuTemperatureCelsius !== null ? (
+      {/* No bounce: inside the sheet's own scroll view of apps before 0.20 it would take the swipe on iOS. */}
+      <ScrollView
+        style={frame.body}
+        contentContainerStyle={frame.content}
+        alwaysBounceVertical={false}
+      >
         <PreviewRow
           theme={theme}
-          icon="Thermometer"
-          label="CPU temperature"
-          value={`${Math.round(current.cpuTemperatureCelsius)} °C`}
-          color={severityColor(theme, temperatureSeverity(current.cpuTemperatureCelsius))}
-          // Degrees on a 0-100 scale: a CPU near its throttle point fills the chart.
-          values={history.map((s) => s.cpuTemperatureCelsius ?? 0)}
+          icon="Cpu"
+          label={`CPU · ${data.cpuCount} cores`}
+          value={formatPercent(current.cpuPercent)}
+          color={loadColor(theme, current.cpuPercent)}
+          values={history.map((s) => s.cpuPercent)}
         />
-      ) : null}
-      <PreviewRow
-        theme={theme}
-        icon="MemoryStick"
-        label={`RAM · ${formatBytes(memory.usedBytes)} / ${formatBytes(memory.totalBytes)}`}
-        value={formatPercent(memoryPercent(memory))}
-        color={severityColor(theme, memorySeverity(memory))}
-        values={history.map((s) => s.memoryPercent)}
-        detail={memoryDetail(memory)}
-      />
-      {network ? (
-        <>
+        {current.cpuTemperatureCelsius !== null ? (
           <PreviewRow
             theme={theme}
-            icon="ArrowDown"
-            label="Download"
-            value={formatRate(current.rxBytesPerSec)}
-            color={theme.colors.accent}
-            values={scaleToPeak(history, (s) => s.rxBytesPerSec)}
+            icon="Thermometer"
+            label="CPU temperature"
+            value={`${Math.round(current.cpuTemperatureCelsius)} °C`}
+            color={severityColor(theme, temperatureSeverity(current.cpuTemperatureCelsius))}
+            // Degrees on a 0-100 scale: a CPU near its throttle point fills the chart.
+            values={history.map((s) => s.cpuTemperatureCelsius ?? 0)}
           />
-          <PreviewRow
-            theme={theme}
-            icon="ArrowUp"
-            label="Upload"
-            value={formatRate(current.txBytesPerSec)}
-            color={theme.colors.accent}
-            values={scaleToPeak(history, (s) => s.txBytesPerSec)}
-          />
-        </>
-      ) : null}
-      {data.gpus.length > 0 ? <GpuSection theme={theme} stats={data} /> : null}
-      {disks.length > 0 ? <DiskSection theme={theme} disks={disks} /> : null}
+        ) : null}
+        <PreviewRow
+          theme={theme}
+          icon="MemoryStick"
+          label={`RAM · ${formatBytes(memory.usedBytes)} / ${formatBytes(memory.totalBytes)}`}
+          value={formatPercent(memoryPercent(memory))}
+          color={severityColor(theme, memorySeverity(memory))}
+          values={history.map((s) => s.memoryPercent)}
+          detail={memoryDetail(memory)}
+        />
+        {network ? (
+          <>
+            <PreviewRow
+              theme={theme}
+              icon="ArrowDown"
+              label="Download"
+              value={formatRate(current.rxBytesPerSec)}
+              color={theme.colors.accent}
+              values={scaleToPeak(history, (s) => s.rxBytesPerSec)}
+            />
+            <PreviewRow
+              theme={theme}
+              icon="ArrowUp"
+              label="Upload"
+              value={formatRate(current.txBytesPerSec)}
+              color={theme.colors.accent}
+              values={scaleToPeak(history, (s) => s.txBytesPerSec)}
+            />
+          </>
+        ) : null}
+        {data.gpus.length > 0 ? <GpuSection theme={theme} stats={data} /> : null}
+        {disks.length > 0 ? <DiskSection theme={theme} disks={disks} /> : null}
+      </ScrollView>
     </View>
   );
 }
