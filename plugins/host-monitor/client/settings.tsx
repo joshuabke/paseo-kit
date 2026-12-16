@@ -96,12 +96,22 @@ export function RecordingSettings({ theme, host }: PluginSurfaceProps) {
     return (
       <SettingsSection title="Recording">
         <SettingsCard>
-          <SettingsAction
-            label="The saved recording settings cannot be read"
-            hint={settings.error}
-            actionLabel="Reset"
-            onPress={() => void settings.reset()}
-          />
+          {settings.status === "error" ? (
+            // The host did not answer; its settings may be fine, so no reset here.
+            <SettingsAction
+              label="Could not load the recording settings"
+              hint={settings.error}
+              actionLabel="Try again"
+              onPress={() => void settings.reload()}
+            />
+          ) : (
+            <SettingsAction
+              label="The saved recording settings cannot be read"
+              hint={settings.saveError ?? settings.error}
+              actionLabel="Reset"
+              onPress={() => void settings.reset()}
+            />
+          )}
         </SettingsCard>
       </SettingsSection>
     );
