@@ -21,6 +21,8 @@ const SAMPLE_INTERVAL_MS = 2000;
 // Disk usage moves slowly; there is no point in asking the kernel every two seconds.
 const DISK_INTERVAL_MS = 30_000;
 const HISTORY_LENGTH = 90;
+// CPU counters advance in steps of 10 to 16 ms: over less time than this, one core reads 0 or 100%.
+const MIN_CORE_INTERVAL_MS = 500;
 // Virtual interfaces mirror traffic already counted on the physical one.
 const IGNORED_INTERFACE = /^(lo|veth|docker|br-|virbr)/;
 // Read-only images (snap packages, CDs) are always full and are not space anyone can run out of.
@@ -59,56 +61,60 @@ interface NetworkTotals {
   tx: number;
 }
 
+interface CpuReading extends CpuTimes {
+  cores: CpuTimes[];
+}
+
 /**
- * Linux: the aggregate line of /proc/stat. iowait counts as idle; steal counts as busy, since on a
- * VPS it is CPU time the guest wanted but the hypervisor gave elsewhere. os.cpus() omits both.
+ * Linux: /proc/stat, the aggregate line and one line per core. iowait counts as idle; steal counts as
+ * busy, since on a VPS it is CPU time the guest wanted but the hypervisor gave elsewhere. os.cpus()
+ * omits both, so a core waiting for a disk would look fully used there.
  */
-function readProcCpuTimes(): CpuTimes | null {
-  try {
-    const line = readFileSync("/proc/stat", "utf8").split("\n", 1)[0] ?? "";
-    if (!line.startsWith("cpu ")) return null;
+export function parseProcStat(text: string): CpuReading | null {
+  let all: CpuTimes | null = null;
+  const cores: CpuTimes[] = [];
+  for (const line of text.split("\n")) {
+    const match = /^cpu(\d*)\s+(.*)$/.exec(line);
+    if (!match) continue;
     // user nice system idle iowait irq softirq steal; guest time is already inside user and nice.
-    const [user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0] = line
+    const [user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0] = (match[2] ?? "")
       .trim()
       .split(/\s+/)
-      .slice(1)
       .map(Number);
-    return { idle: idle + iowait, total: user + nice + system + idle + iowait + irq + softirq + steal };
+    const times = { idle: idle + iowait, total: user + nice + system + idle + iowait + irq + softirq + steal };
+    if (match[1]) cores.push(times);
+    else all = times;
+  }
+  return all ? { ...all, cores } : null;
+}
+
+function readCpuTimes(): CpuReading {
+  try {
+    const proc = parseProcStat(readFileSync("/proc/stat", "utf8"));
+    if (proc) return proc;
   } catch {
-    return null;
+    // Not Linux: os.cpus() below.
   }
-}
-
-function readCpuTimes(): CpuTimes {
-  const proc = readProcCpuTimes();
-  if (proc) return proc;
-  let idle = 0;
-  let total = 0;
-  for (const cpu of os.cpus()) {
-    const { user, nice, sys, idle: cpuIdle, irq } = cpu.times;
-    idle += cpuIdle;
-    total += user + nice + sys + cpuIdle + irq;
-  }
-  return { idle, total };
-}
-
-function readCoreTimes(): CpuTimes[] {
-  return os.cpus().map(({ times: { user, nice, sys, idle, irq } }) => ({
+  const cores = os.cpus().map(({ times: { user, nice, sys, idle, irq } }) => ({
     idle,
     total: user + nice + sys + idle + irq,
   }));
+  return {
+    idle: cores.reduce((sum, core) => sum + core.idle, 0),
+    total: cores.reduce((sum, core) => sum + core.total, 0),
+    cores,
+  };
 }
 
-/** Load of the busiest core between two readings; null when the set of cores changed. */
+/** Load of the busiest core between two readings; null when the set of cores changed or no time passed. */
 export function busiestCore(previous: readonly CpuTimes[], next: readonly CpuTimes[]): number | null {
-  if (next.length === 0 || previous.length !== next.length) return null;
-  return Math.max(
-    ...next.map((core, index) => {
-      const before = previous[index] ?? core;
-      const total = core.total - before.total;
-      return total > 0 ? Math.min(Math.max(1 - (core.idle - before.idle) / total, 0), 1) * 100 : 0;
-    }),
-  );
+  if (previous.length !== next.length) return null;
+  const loads = next.flatMap((core, index) => {
+    const before = previous[index] ?? core;
+    const total = core.total - before.total;
+    return total > 0 ? [Math.min(Math.max(1 - (core.idle - before.idle) / total, 0), 1) * 100] : [];
+  });
+  return loads.length > 0 ? Math.max(...loads) : null;
 }
 
 /** Memory everywhere but macOS: Linux counts the page cache as free, other systems use os.freemem. */
@@ -398,7 +404,7 @@ export function startSampler({
   const isMac = process.platform === "darwin";
   const history: HostSample[] = [];
   let previousCpu = readCpuTimes();
-  let previousCores = readCoreTimes();
+  let stopped = false;
   let previousNet = readNetworkTotals();
   let previousAt = Date.now();
   let networkTotals = previousNet;
@@ -445,9 +451,10 @@ export function startSampler({
   };
 
   const tick = () => {
+    // The first tick may still be waiting for nvidia-smi when the plugin stops.
+    if (stopped) return;
     const now = Date.now();
     const cpu = readCpuTimes();
-    const cores = readCoreTimes();
     const net = readNetworkTotals();
     const seconds = Math.max((now - previousAt) / 1000, 0.001);
     const totalDelta = cpu.total - previousCpu.total;
@@ -466,7 +473,8 @@ export function startSampler({
     const sample: HostSample = {
       at: now,
       cpuPercent: totalDelta > 0 ? (1 - idleDelta / totalDelta) * 100 : 0,
-      busiestCorePercent: busiestCore(previousCores, cores),
+      busiestCorePercent:
+        now - previousAt >= MIN_CORE_INTERVAL_MS ? busiestCore(previousCpu.cores, cpu.cores) : null,
       memoryPercent: (memory.usedBytes / memory.totalBytes) * 100,
       rxBytesPerSec: net && previousNet ? Math.max(net.rx - previousNet.rx, 0) / seconds : 0,
       txBytesPerSec: net && previousNet ? Math.max(net.tx - previousNet.tx, 0) / seconds : 0,
@@ -483,7 +491,6 @@ export function startSampler({
     onReading?.({ sample, memory, gpus });
 
     previousCpu = cpu;
-    previousCores = cores;
     previousNet = net;
     previousAt = now;
     networkTotals = net;
@@ -549,6 +556,7 @@ export function startSampler({
       };
     },
     stop() {
+      stopped = true;
       clearInterval(timer);
       clearInterval(diskTimer);
     },

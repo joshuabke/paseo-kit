@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readdir, stat, unlink } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, stat, truncate, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { sumGpuMemory, type GpuUsage, type HostSample, type MemoryUsage } from "../shared/stats";
@@ -49,11 +49,22 @@ export function defaultLogDir(): string {
 
 /** Deletes this log's own files older than `KEEP_DAYS`; anything else in the folder stays. */
 async function removeOldFiles(dir: string, now: number): Promise<void> {
-  const oldest = localTimestamp(now - (KEEP_DAYS - 1) * 86_400_000).slice(0, 10);
+  // Calendar days, not 24 h each: the clock change must not cost a day.
+  const first = new Date(now);
+  first.setDate(first.getDate() - (KEEP_DAYS - 1));
+  const oldest = localTimestamp(first.getTime()).slice(0, 10);
   for (const name of await readdir(dir)) {
     const day = LOG_FILE.exec(name)?.[1];
     if (day && day < oldest) await unlink(path.join(dir, name)).catch(() => {});
   }
+}
+
+/** Cuts off a row that a crash or a full disk left unfinished, so the next one starts on its own line. */
+async function dropPartialRow(file: string): Promise<void> {
+  const content = await readFile(file).catch(() => null);
+  if (!content) return;
+  const end = content.lastIndexOf("\n") + 1;
+  if (end < content.length) await truncate(file, end);
 }
 
 /** Appends each reading to one CSV file per day. */
@@ -68,6 +79,7 @@ export function createHistoryLog(dir = defaultLogDir()) {
     await mkdir(dir, { recursive: true });
     if (day !== currentDay) {
       await removeOldFiles(dir, reading.sample.at);
+      await dropPartialRow(file);
       currentDay = day;
     }
     const size = await stat(file).then((info) => info.size, () => 0);
@@ -86,6 +98,8 @@ export function createHistoryLog(dir = defaultLogDir()) {
             // Once per outage, not every two seconds.
             if (!failed) console.error("host-monitor: cannot write the history file", error);
             failed = true;
+            // Makes the next write check the file for a partial row.
+            currentDay = "";
           },
         )
         .finally(() => {

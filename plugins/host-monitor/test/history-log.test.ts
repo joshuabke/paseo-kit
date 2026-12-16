@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createHistoryLog, csvRow, localTimestamp, type Reading } from "../server/history-log";
-import { busiestCore, startSampler } from "../server/sampler";
+import { busiestCore, parseProcStat, startSampler } from "../server/sampler";
 
 const GIB = 1024 ** 3;
 
@@ -86,6 +86,30 @@ test("keeps 14 days and leaves other files alone", async () => {
   });
 });
 
+test("the clock change does not cost a day", async () => {
+  await withDir(async (dir) => {
+    // 13 calendar days back from 23:30 on Nov 5 is Oct 23; in Europe the clocks change in between.
+    for (const name of ["host-2026-10-22.csv", "host-2026-10-23.csv"]) writeFileSync(path.join(dir, name), "x\n");
+    await createHistoryLog(dir).write(reading(new Date(2026, 10, 5, 23, 30).getTime()));
+    assert.deepEqual(readdirSync(dir).sort(), ["host-2026-10-23.csv", "host-2026-11-05.csv"]);
+  });
+});
+
+test("an unfinished row or header is dropped, not continued", async () => {
+  await withDir(async (dir) => {
+    const at = new Date(2026, 11, 16, 12).getTime();
+    const file = path.join(dir, "host-2026-12-16.csv");
+    await createHistoryLog(dir).write(reading(at));
+    const whole = readFileSync(file, "utf8");
+    writeFileSync(file, `${whole}2026-12-16T12:00:02+01:00,4.0,98.0,163`);
+    await createHistoryLog(dir).write(reading(at + 4000));
+    assert.equal(readFileSync(file, "utf8"), whole + csvRow(reading(at + 4000)));
+    writeFileSync(file, "time,cpu_per");
+    await createHistoryLog(dir).write(reading(at));
+    assert.equal(readFileSync(file, "utf8"), whole);
+  });
+});
+
 test("a folder that cannot be written does not reject", async (t) => {
   t.mock.method(console, "error", () => {});
   await withDir(async (dir) => {
@@ -101,6 +125,25 @@ test("the busiest core shows a load the average hides", () => {
   assert.equal(busiestCore(before, after), 95);
   // A core taken offline shifts the list, so the two readings cannot be compared.
   assert.equal(busiestCore(before, after.slice(1)), null);
+  assert.equal(busiestCore(before, before), null);
+});
+
+test("Linux: a core waiting for a disk is idle, not busy", () => {
+  const stat = (idle: number, iowait: number) =>
+    parseProcStat(`cpu  0 0 0 ${idle} ${iowait} 0 0 0 0 0\ncpu0 0 0 0 ${idle} ${iowait} 0 0 0 0 0\nintr 5\n`);
+  const before = stat(100, 0);
+  const after = stat(110, 190);
+  assert.ok(before && after);
+  assert.equal(after.cores.length, 1);
+  assert.equal(busiestCore(before.cores, after.cores), 0);
+});
+
+test("a sampler stopped before its first sample records nothing", async () => {
+  const readings: Reading[] = [];
+  const sampler = startSampler({ readGpus: async () => [], onReading: (next) => readings.push(next) });
+  sampler.stop();
+  await sampler.read();
+  assert.equal(readings.length, 0);
 });
 
 test("the sampler hands each reading on", async () => {
