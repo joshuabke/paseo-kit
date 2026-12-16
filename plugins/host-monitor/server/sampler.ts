@@ -488,7 +488,7 @@ export function startSampler({
     };
     history.push(sample);
     if (history.length > HISTORY_LENGTH) history.shift();
-    onReading?.({ sample, memory, gpus });
+    onReading?.({ sample, memory, gpus, disks, hasNetwork: net !== null && previousNet !== null });
 
     previousCpu = cpu;
     previousNet = net;

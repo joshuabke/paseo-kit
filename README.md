@@ -24,7 +24,7 @@ complete, self-contained Paseo plugin project.
 - Yellow above 70% (80 °C), red above 90% (90 °C); on a narrow sidebar network speed goes first, then disk, VRAM, GPU power and the temperatures.
 - Popover with about three minutes of history per metric, usage of each local disk, GPU power, VRAM and temperature, uptime and load average.
 - Plugin settings turn each figure on or off, per host and per device; with several hosts the line follows the host the app selects.
-- Samples every 2 s on the daemon and keeps 14 days as CSV files in `~/.paseo/host-monitor`, including RAM and the busiest core. Network speed and CPU temperature need Linux; the GPU needs `nvidia-smi` (Linux or Windows).
+- Samples every 2 s on the daemon and keeps that history in memory. Optional recording to daily CSV files in `~/.paseo/host-monitor`, with the figures and the number of days you choose. Network speed and CPU temperature need Linux; the GPU needs `nvidia-smi` (Linux or Windows).
 
 ### ccusage-stats
 
