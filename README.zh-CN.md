@@ -22,7 +22,7 @@
 - 超过 70%（80 °C）变黄，超过 90%（90 °C）变红；侧边栏较窄时依次隐藏网速、磁盘、显存、GPU 功耗和温度。
 - 弹出层展示每项指标约三分钟的历史、每块本地磁盘的用量、GPU 功耗、显存和温度、运行时间和负载。
 - 插件设置可按主机、按设备单独开关每项数据；连接多台主机时，该行跟随 app 当前选中的主机。
-- daemon 每 2 秒采样一次，历史保存在内存中。网速和 CPU 温度仅支持 Linux；GPU 需要 `nvidia-smi`（Linux 或 Windows）。
+- daemon 每 2 秒采样一次，并在 `~/.paseo/host-monitor` 中以 CSV 文件保留 14 天，包括内存和最忙核心的负载。网速和 CPU 温度仅支持 Linux；GPU 需要 `nvidia-smi`（Linux 或 Windows）。
 
 ### ccusage-stats
 

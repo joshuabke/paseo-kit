@@ -1,5 +1,6 @@
 import v8 from "node:v8";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createHistoryLog } from "./server/history-log";
 import { startSampler } from "./server/sampler";
 import { hostStatsRpc } from "./shared/stats";
 
@@ -12,7 +13,8 @@ import { hostStatsRpc } from "./shared/stats";
 v8.setFlagsFromString("--no-maglev");
 
 export default function contribute(server: PluginServerContext) {
-  const sampler = startSampler();
+  const log = createHistoryLog();
+  const sampler = startSampler({ onReading: (reading) => void log.write(reading) });
   server.handle(hostStatsRpc, () => sampler.read());
   return () => sampler.stop();
 }

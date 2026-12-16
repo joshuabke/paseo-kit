@@ -5,6 +5,7 @@ import os from "node:os";
 import { promisify } from "node:util";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { hostStatsRpc } from "../shared/stats";
+import type { Reading } from "./history-log";
 import {
   sumGpuMemory,
   type DiskUsage,
@@ -89,6 +90,25 @@ function readCpuTimes(): CpuTimes {
     total += user + nice + sys + cpuIdle + irq;
   }
   return { idle, total };
+}
+
+function readCoreTimes(): CpuTimes[] {
+  return os.cpus().map(({ times: { user, nice, sys, idle, irq } }) => ({
+    idle,
+    total: user + nice + sys + idle + irq,
+  }));
+}
+
+/** Load of the busiest core between two readings; null when the set of cores changed. */
+export function busiestCore(previous: readonly CpuTimes[], next: readonly CpuTimes[]): number | null {
+  if (next.length === 0 || previous.length !== next.length) return null;
+  return Math.max(
+    ...next.map((core, index) => {
+      const before = previous[index] ?? core;
+      const total = core.total - before.total;
+      return total > 0 ? Math.min(Math.max(1 - (core.idle - before.idle) / total, 0), 1) * 100 : 0;
+    }),
+  );
 }
 
 /** Memory everywhere but macOS: Linux counts the page cache as free, other systems use os.freemem. */
@@ -367,16 +387,18 @@ function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
   });
 }
 
-/** `readGpus` stands in for nvidia-smi in tests. */
+/** `readGpus` stands in for nvidia-smi in tests; `onReading` gets every sample as it is taken. */
 export function startSampler({
   readGpus = readNvidiaGpus,
-}: { readGpus?: () => Promise<GpuUsage[] | null> } = {}): {
+  onReading,
+}: { readGpus?: () => Promise<GpuUsage[] | null>; onReading?: (reading: Reading) => void } = {}): {
   read(): Promise<HostStats>;
   stop(): void;
 } {
   const isMac = process.platform === "darwin";
   const history: HostSample[] = [];
   let previousCpu = readCpuTimes();
+  let previousCores = readCoreTimes();
   let previousNet = readNetworkTotals();
   let previousAt = Date.now();
   let networkTotals = previousNet;
@@ -425,6 +447,7 @@ export function startSampler({
   const tick = () => {
     const now = Date.now();
     const cpu = readCpuTimes();
+    const cores = readCoreTimes();
     const net = readNetworkTotals();
     const seconds = Math.max((now - previousAt) / 1000, 0.001);
     const totalDelta = cpu.total - previousCpu.total;
@@ -443,6 +466,7 @@ export function startSampler({
     const sample: HostSample = {
       at: now,
       cpuPercent: totalDelta > 0 ? (1 - idleDelta / totalDelta) * 100 : 0,
+      busiestCorePercent: busiestCore(previousCores, cores),
       memoryPercent: (memory.usedBytes / memory.totalBytes) * 100,
       rxBytesPerSec: net && previousNet ? Math.max(net.rx - previousNet.rx, 0) / seconds : 0,
       txBytesPerSec: net && previousNet ? Math.max(net.tx - previousNet.tx, 0) / seconds : 0,
@@ -456,8 +480,10 @@ export function startSampler({
     };
     history.push(sample);
     if (history.length > HISTORY_LENGTH) history.shift();
+    onReading?.({ sample, memory, gpus });
 
     previousCpu = cpu;
+    previousCores = cores;
     previousNet = net;
     previousAt = now;
     networkTotals = net;
@@ -509,6 +535,7 @@ export function startSampler({
         current: current ?? {
           at: Date.now(),
           cpuPercent: 0,
+          busiestCorePercent: null,
           memoryPercent: 0,
           rxBytesPerSec: 0,
           txBytesPerSec: 0,
