@@ -5,6 +5,7 @@ import os from "node:os";
 import { promisify } from "node:util";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { hostStatsRpc } from "../shared/stats";
+import type { Reading } from "./history-log";
 import {
   sumGpuMemory,
   type DiskUsage,
@@ -20,6 +21,8 @@ const SAMPLE_INTERVAL_MS = 2000;
 // Disk usage moves slowly; there is no point in asking the kernel every two seconds.
 const DISK_INTERVAL_MS = 30_000;
 const HISTORY_LENGTH = 90;
+// CPU counters advance in steps of 10 to 16 ms: over less time than this, one core reads 0 or 100%.
+const MIN_CORE_INTERVAL_MS = 500;
 // Virtual interfaces mirror traffic already counted on the physical one.
 const IGNORED_INTERFACE = /^(lo|veth|docker|br-|virbr)/;
 // Read-only images (snap packages, CDs) are always full and are not space anyone can run out of.
@@ -58,37 +61,60 @@ interface NetworkTotals {
   tx: number;
 }
 
-/**
- * Linux: the aggregate line of /proc/stat. iowait counts as idle; steal counts as busy, since on a
- * VPS it is CPU time the guest wanted but the hypervisor gave elsewhere. os.cpus() omits both.
- */
-function readProcCpuTimes(): CpuTimes | null {
-  try {
-    const line = readFileSync("/proc/stat", "utf8").split("\n", 1)[0] ?? "";
-    if (!line.startsWith("cpu ")) return null;
-    // user nice system idle iowait irq softirq steal; guest time is already inside user and nice.
-    const [user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0] = line
-      .trim()
-      .split(/\s+/)
-      .slice(1)
-      .map(Number);
-    return { idle: idle + iowait, total: user + nice + system + idle + iowait + irq + softirq + steal };
-  } catch {
-    return null;
-  }
+interface CpuReading extends CpuTimes {
+  cores: CpuTimes[];
 }
 
-function readCpuTimes(): CpuTimes {
-  const proc = readProcCpuTimes();
-  if (proc) return proc;
-  let idle = 0;
-  let total = 0;
-  for (const cpu of os.cpus()) {
-    const { user, nice, sys, idle: cpuIdle, irq } = cpu.times;
-    idle += cpuIdle;
-    total += user + nice + sys + cpuIdle + irq;
+/**
+ * Linux: /proc/stat, the aggregate line and one line per core. iowait counts as idle; steal counts as
+ * busy, since on a VPS it is CPU time the guest wanted but the hypervisor gave elsewhere. os.cpus()
+ * omits both, so a core waiting for a disk would look fully used there.
+ */
+export function parseProcStat(text: string): CpuReading | null {
+  let all: CpuTimes | null = null;
+  const cores: CpuTimes[] = [];
+  for (const line of text.split("\n")) {
+    const match = /^cpu(\d*)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    // user nice system idle iowait irq softirq steal; guest time is already inside user and nice.
+    const [user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0] = (match[2] ?? "")
+      .trim()
+      .split(/\s+/)
+      .map(Number);
+    const times = { idle: idle + iowait, total: user + nice + system + idle + iowait + irq + softirq + steal };
+    if (match[1]) cores.push(times);
+    else all = times;
   }
-  return { idle, total };
+  return all ? { ...all, cores } : null;
+}
+
+function readCpuTimes(): CpuReading {
+  try {
+    const proc = parseProcStat(readFileSync("/proc/stat", "utf8"));
+    if (proc) return proc;
+  } catch {
+    // Not Linux: os.cpus() below.
+  }
+  const cores = os.cpus().map(({ times: { user, nice, sys, idle, irq } }) => ({
+    idle,
+    total: user + nice + sys + idle + irq,
+  }));
+  return {
+    idle: cores.reduce((sum, core) => sum + core.idle, 0),
+    total: cores.reduce((sum, core) => sum + core.total, 0),
+    cores,
+  };
+}
+
+/** Load of the busiest core between two readings; null when the set of cores changed or no time passed. */
+export function busiestCore(previous: readonly CpuTimes[], next: readonly CpuTimes[]): number | null {
+  if (previous.length !== next.length) return null;
+  const loads = next.flatMap((core, index) => {
+    const before = previous[index] ?? core;
+    const total = core.total - before.total;
+    return total > 0 ? [Math.min(Math.max(1 - (core.idle - before.idle) / total, 0), 1) * 100] : [];
+  });
+  return loads.length > 0 ? Math.max(...loads) : null;
 }
 
 /** Memory everywhere but macOS: Linux counts the page cache as free, other systems use os.freemem. */
@@ -367,16 +393,18 @@ function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
   });
 }
 
-/** `readGpus` stands in for nvidia-smi in tests. */
+/** `readGpus` stands in for nvidia-smi in tests; `onReading` gets every sample as it is taken. */
 export function startSampler({
   readGpus = readNvidiaGpus,
-}: { readGpus?: () => Promise<GpuUsage[] | null> } = {}): {
+  onReading,
+}: { readGpus?: () => Promise<GpuUsage[] | null>; onReading?: (reading: Reading) => void } = {}): {
   read(): Promise<HostStats>;
   stop(): void;
 } {
   const isMac = process.platform === "darwin";
   const history: HostSample[] = [];
   let previousCpu = readCpuTimes();
+  let stopped = false;
   let previousNet = readNetworkTotals();
   let previousAt = Date.now();
   let networkTotals = previousNet;
@@ -423,6 +451,8 @@ export function startSampler({
   };
 
   const tick = () => {
+    // The first tick may still be waiting for nvidia-smi when the plugin stops.
+    if (stopped) return;
     const now = Date.now();
     const cpu = readCpuTimes();
     const net = readNetworkTotals();
@@ -443,6 +473,8 @@ export function startSampler({
     const sample: HostSample = {
       at: now,
       cpuPercent: totalDelta > 0 ? (1 - idleDelta / totalDelta) * 100 : 0,
+      busiestCorePercent:
+        now - previousAt >= MIN_CORE_INTERVAL_MS ? busiestCore(previousCpu.cores, cpu.cores) : null,
       memoryPercent: (memory.usedBytes / memory.totalBytes) * 100,
       rxBytesPerSec: net && previousNet ? Math.max(net.rx - previousNet.rx, 0) / seconds : 0,
       txBytesPerSec: net && previousNet ? Math.max(net.tx - previousNet.tx, 0) / seconds : 0,
@@ -456,6 +488,7 @@ export function startSampler({
     };
     history.push(sample);
     if (history.length > HISTORY_LENGTH) history.shift();
+    onReading?.({ sample, memory, gpus, disks, hasNetwork: net !== null && previousNet !== null });
 
     previousCpu = cpu;
     previousNet = net;
@@ -509,6 +542,7 @@ export function startSampler({
         current: current ?? {
           at: Date.now(),
           cpuPercent: 0,
+          busiestCorePercent: null,
           memoryPercent: 0,
           rxBytesPerSec: 0,
           txBytesPerSec: 0,
@@ -522,6 +556,7 @@ export function startSampler({
       };
     },
     stop() {
+      stopped = true;
       clearInterval(timer);
       clearInterval(diskTimer);
     },

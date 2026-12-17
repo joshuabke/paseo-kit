@@ -552,6 +552,11 @@ function HostPopover({
           value={formatPercent(current.cpuPercent)}
           color={loadColor(theme, current.cpuPercent)}
           values={history.map((s) => s.cpuPercent)}
+          detail={
+            current.busiestCorePercent !== null
+              ? `Busiest core ${formatPercent(current.busiestCorePercent)}`
+              : undefined
+          }
         />
         {current.cpuTemperatureCelsius !== null ? (
           <PreviewRow

@@ -4,6 +4,8 @@ import { z } from "zod";
 const sampleSchema = z.object({
   at: z.number(),
   cpuPercent: z.number(),
+  /** The most loaded core: one busy thread is 4% of a 28-core CPU but 100% here. Null if unknown. */
+  busiestCorePercent: z.number().nullable(),
   memoryPercent: z.number(),
   rxBytesPerSec: z.number(),
   txBytesPerSec: z.number(),

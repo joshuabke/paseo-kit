@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { DisplayScreen, DisplaySettings } from "./client/settings";
+import { DisplayScreen, HostMonitorSettings } from "./client/settings";
 import { HostStatusItem } from "./client/sidebar";
 
 export default function contribute(client: PluginClientContext) {
@@ -8,7 +8,7 @@ export default function contribute(client: PluginClientContext) {
     id: "display",
     title: "Display",
     icon: "SlidersHorizontal",
-    Component: DisplaySettings,
+    Component: HostMonitorSettings,
   });
   client.addScreen({ id: "display", title: "Host monitor display", Component: DisplayScreen });
   return () => {};
